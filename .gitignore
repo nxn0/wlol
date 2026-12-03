@@ -1,0 +1,13 @@
+# Never commit Broadcom binaries, decompiled wl code or extracted firmware
+*.ko
+*.ko.zst
+*.fw
+*.bin
+out/
+decomp/
+*.o
+*.mod
+*.mod.c
+.*.cmd
+*.symvers
+modules.order
