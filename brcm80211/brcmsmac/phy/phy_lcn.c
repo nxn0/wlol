@@ -1211,26 +1211,38 @@ static bool wlc_lcnphy_calc_rx_iq_comp(struct brcms_phy *pi, u16 num_samps)
 	if (arsh >= 0) {
 		a = (-(iq << (30 - iq_nbits)) + (ii >> (1 + arsh)));
 		temp = (s32) (ii >> arsh);
-		if (temp == 0)
-			return false;
+		if (temp == 0) {
+			/* Keep the old compensation instead of leaving it zeroed */
+			result = false;
+			goto cleanup;
+		}
 	} else {
 		a = (-(iq << (30 - iq_nbits)) + (ii << (-1 - arsh)));
 		temp = (s32) (ii << -arsh);
-		if (temp == 0)
-			return false;
+		if (temp == 0) {
+			/* Keep the old compensation instead of leaving it zeroed */
+			result = false;
+			goto cleanup;
+		}
 	}
 	a /= temp;
 	brsh = qq_nbits - 31 + 20;
 	if (brsh >= 0) {
 		b = (qq << (31 - qq_nbits));
 		temp = (s32) (ii >> brsh);
-		if (temp == 0)
-			return false;
+		if (temp == 0) {
+			/* Keep the old compensation instead of leaving it zeroed */
+			result = false;
+			goto cleanup;
+		}
 	} else {
 		b = (qq << (31 - qq_nbits));
 		temp = (s32) (ii << -brsh);
-		if (temp == 0)
-			return false;
+		if (temp == 0) {
+			/* Keep the old compensation instead of leaving it zeroed */
+			result = false;
+			goto cleanup;
+		}
 	}
 	b /= temp;
 	b -= a * a;
@@ -1308,7 +1320,7 @@ wlc_lcnphy_rx_iq_cal(struct brcms_phy *pi,
 	u16 tx_pwr_ctrl;
 	u8 tx_gain_index_old = 0;
 	bool result = false, tx_gain_override_old = false;
-	u16 i, Core1TxControl_old,
+	u16 i, Core1TxControl_old, RFOverride0_old,
 	    RFOverrideVal0_old, rfoverride2_old, rfoverride2val_old,
 	    rfoverride3_old, rfoverride3val_old, rfoverride4_old,
 	    rfoverride4val_old, afectrlovr_old, afectrlovrval_old;
@@ -1349,7 +1361,7 @@ wlc_lcnphy_rx_iq_cal(struct brcms_phy *pi,
 
 	or_phy_reg(pi, 0x631, 0x0015);
 
-	read_phy_reg(pi, 0x44c); /* RFOverride0_old */
+	RFOverride0_old = read_phy_reg(pi, 0x44c);
 	RFOverrideVal0_old = read_phy_reg(pi, 0x44d);
 	rfoverride2_old = read_phy_reg(pi, 0x4b0);
 	rfoverride2val_old = read_phy_reg(pi, 0x4b1);
@@ -1429,7 +1441,7 @@ stop_tone:
 
 	write_phy_reg(pi, 0x631, Core1TxControl_old);
 
-	write_phy_reg(pi, 0x44c, RFOverrideVal0_old);
+	write_phy_reg(pi, 0x44c, RFOverride0_old);
 	write_phy_reg(pi, 0x44d, RFOverrideVal0_old);
 	write_phy_reg(pi, 0x4b0, rfoverride2_old);
 	write_phy_reg(pi, 0x4b1, rfoverride2val_old);
@@ -2514,9 +2526,19 @@ wlc_lcnphy_tx_iqlo_loopback(struct brcms_phy *pi, u16 *values_to_save)
 
 	or_radio_reg(pi, RADIO_2064_REG0FF, 0x10);
 	udelay(20);
-	write_radio_reg(pi, RADIO_2064_REG012, 0x02);
-	or_radio_reg(pi, RADIO_2064_REG112, 0x06);
-	write_radio_reg(pi, RADIO_2064_REG036, 0x11);
+	if (LCNREV_IS(pi->pubpi.phy_rev, 1) && CHSPEC_IS2G(pi->radio_chanspec)) {
+		/*
+		 * wl (BCM4313, rev 1, 2.4 GHz) sets PHY 0x4d7 bits 0 and 6 here
+		 * and does not touch radio 0x012, 0x036 or 0x112.
+		 * The caller saves and restores 0x4d7.
+		 */
+		mod_phy_reg(pi, 0x4d7, (0x1 << 0), (0x1 << 0));
+		mod_phy_reg(pi, 0x4d7, (0x1 << 6), (0x1 << 6));
+	} else {
+		write_radio_reg(pi, RADIO_2064_REG012, 0x02);
+		or_radio_reg(pi, RADIO_2064_REG112, 0x06);
+		write_radio_reg(pi, RADIO_2064_REG036, 0x11);
+	}
 	write_radio_reg(pi, RADIO_2064_REG059, 0xcc);
 	write_radio_reg(pi, RADIO_2064_REG05C, 0x2e);
 	write_radio_reg(pi, RADIO_2064_REG078, 0xd7);
@@ -2543,7 +2565,12 @@ wlc_lcnphy_tx_iqlo_loopback_cleanup(struct brcms_phy *pi, u16 *values_to_save)
 {
 	int i;
 
-	and_phy_reg(pi, 0x44c, 0x0 >> 11);
+	/*
+	 * Clear only the two loopback overrides set in tx_iqlo_loopback.
+	 * This used to AND the register with 0 (0x0 >> 11), dropping every RF
+	 * override in 0x44c. wl clears bits 11-12 only (0x44c &= 0xe7ff).
+	 */
+	and_phy_reg(pi, 0x44c, (u16)~((0x1 << 12) | (0x1 << 11)));
 
 	and_phy_reg(pi, 0x43b, 0xC);
 
@@ -2583,7 +2610,7 @@ wlc_lcnphy_tx_iqlo_cal(struct brcms_phy *pi,
 	u16 *command_nums = command_nums_fullcal;
 
 	u16 *start_coeffs = NULL, *cal_cmds = NULL, cal_type, diq_start;
-	u16 tx_pwr_ctrl_old, save_txpwrctrlrfctrl2;
+	u16 tx_pwr_ctrl_old, save_txpwrctrlrfctrl2, save_4d7;
 	u16 save_sslpnCalibClkEnCtrl, save_sslpnRxFeClkEnCtrl;
 	bool tx_gain_override_old;
 	struct lcnphy_txgains old_gains;
@@ -2640,6 +2667,7 @@ wlc_lcnphy_tx_iqlo_cal(struct brcms_phy *pi,
 
 	mod_phy_reg(pi, 0x4db, (0x7 << 12), (2) << 12);
 
+	save_4d7 = read_phy_reg(pi, 0x4d7);
 	wlc_lcnphy_tx_iqlo_loopback(pi, values_to_save);
 
 	tx_gain_override_old = wlc_lcnphy_tx_gain_override_enabled(pi);
@@ -2764,12 +2792,17 @@ wlc_lcnphy_tx_iqlo_cal(struct brcms_phy *pi,
 				      txiqlocal_bestcoeffs[5], 2, 16, 85);
 
 cleanup:
-	wlc_lcnphy_tx_iqlo_loopback_cleanup(pi, values_to_save);
-	kfree(values_to_save);
-
+	/*
+	 * Stop the tone before restoring the loopback radio registers, as wl
+	 * does. Stopping it afterwards clears radio 0x112 bits 1-2 again.
+	 */
 	if (!keep_tone)
 		wlc_lcnphy_stop_tx_tone(pi);
 
+	wlc_lcnphy_tx_iqlo_loopback_cleanup(pi, values_to_save);
+	kfree(values_to_save);
+
+	write_phy_reg(pi, 0x4d7, save_4d7);
 	write_phy_reg(pi, 0x4db, save_txpwrctrlrfctrl2);
 
 	write_phy_reg(pi, 0x453, 0);
