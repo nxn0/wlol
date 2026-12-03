@@ -1236,10 +1236,15 @@ static void b43_phy_lcn_txpwrtbl_iqlo_cal(struct b43_wldev *dev)
 		target_gains.pga_gain = 0;
 		target_gains.pad_gain = 30;
 		target_gains.dac_gain = 0;
+		lcn->cal_done = false;
 		b43_phy_lcn_set_tx_pwr_by_index(dev, 16);
 		b43_phy_lcn_tx_iqlo_cal(dev, &target_gains);
 		b43_phy_lcn_get_radio_loft(dev, &ei0, &eq0, &fi0, &fq0);
 	}
+
+	/* Don't spread partial results from a timed-out calibration */
+	if (!lcn->cal_done)
+		return;
 
 	b43_phy_lcn_get_tx_iqcc(dev, &a, &b);
 	didq = b43_phy_lcn_get_tx_locc(dev);
@@ -1392,6 +1397,11 @@ static bool b43_phy_lcn_calc_rx_iq_comp(struct b43_wldev *dev, u16 num_samps)
 	}
 	b /= temp;
 	b -= a * a;
+	if (b < 0) {
+		/* Noisy estimate; int_sqrt of a negative would be garbage */
+		result = false;
+		goto cleanup;
+	}
 	b = (s32)int_sqrt((unsigned long)b);
 	b -= (1 << 10);
 	a0_new = (u16)(a & 0x3ff);
@@ -1610,6 +1620,7 @@ static void b43_phy_lcn_calibrate(struct b43_wldev *dev)
 	struct b43_phy_lcn *lcn = dev->phy.lcn;
 	struct lcn_tx_gains saved_gains;
 	u16 saved_pa_gain, saved_rfpower, saved_pwrctrl;
+	u16 saved_iqcc_a, saved_iqcc_b, saved_locc;
 	u8 saved_bbmult;
 	bool rx_ok;
 
@@ -1634,6 +1645,8 @@ static void b43_phy_lcn_calibrate(struct b43_wldev *dev)
 	saved_bbmult = b43_phy_lcn_get_bbmult(dev);
 	saved_rfpower = b43_phy_read(dev, 0x6a6);
 	saved_pwrctrl = b43_phy_lcn_get_tx_pwr_ctrl(dev);
+	b43_phy_lcn_get_tx_iqcc(dev, &saved_iqcc_a, &saved_iqcc_b);
+	saved_locc = b43_phy_lcn_get_tx_locc(dev);
 
 	b43_phy_lcn_deaf_mode(dev, true);
 
@@ -1650,8 +1663,15 @@ static void b43_phy_lcn_calibrate(struct b43_wldev *dev)
 	b43_phy_lcn_set_pa_gain(dev, saved_pa_gain);
 	b43_phy_lcn_set_bbmult(dev, saved_bbmult);
 	b43_phy_write(dev, 0x6a6, saved_rfpower);
-	b43_phy_lcn_set_tx_iqcc(dev, lcn->txiqlocal_a, lcn->txiqlocal_b);
-	b43_phy_lcn_set_tx_locc(dev, lcn->txiqlocal_didq);
+	if (lcn->cal_done) {
+		b43_phy_lcn_set_tx_iqcc(dev, lcn->txiqlocal_a,
+					lcn->txiqlocal_b);
+		b43_phy_lcn_set_tx_locc(dev, lcn->txiqlocal_didq);
+	} else {
+		/* Calibration failed: keep the correction we had before */
+		b43_phy_lcn_set_tx_iqcc(dev, saved_iqcc_a, saved_iqcc_b);
+		b43_phy_lcn_set_tx_locc(dev, saved_locc);
+	}
 	if (saved_pwrctrl != B43_LCN_TX_PWR_CTRL_OFF)
 		b43_lcn_phy_mod(dev, 0x4a4, B43_LCN_TX_PWR_CTRL_MASK,
 				saved_pwrctrl);
